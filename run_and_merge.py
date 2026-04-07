@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
 """
-run_and_merge.py
-----------------
+Eager profraw processor
+========================
 Runs test files through the instrumented stage1 compiler one by one.
-After each test, merges the .profraw files into a running combined.profdata
-and deletes them right away so they don't pile up on disk.
+After each test, merges the generated .profraw files into a running
+combined.profdata and deletes them immediately — so profraw files never
+pile up on disk no matter how many tests you run.
 
 Usage:
-    python3 coverage/run_and_merge.py tests/ui/consts/const-eval-error-kinds.rs
-    python3 coverage/run_and_merge.py --suite tests/ui/generics
+    python3 coverage/run_and_merge.py [TEST_FILES...]
+    python3 coverage/run_and_merge.py --suite tests/ui/consts
     python3 coverage/run_and_merge.py --suite tests/ui/async-await --suite tests/ui/traits
+
+Examples:
+    # Run a single test
+    python3 coverage/run_and_merge.py tests/ui/consts/const-eval-error-kinds.rs
+
+    # Run all .rs files under a directory
+    python3 coverage/run_and_merge.py --suite tests/ui/generics
+
+    # Run everything and save to a custom profdata path
+    python3 coverage/run_and_merge.py --suite tests/ui/expr --output coverage/expr.profdata
 """
 
 import argparse
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,30 +61,78 @@ def find_build_paths(repo_root: str) -> tuple:
 
 
 # ---------------------------------------------------------------------------
+# Directive parsing
+# ---------------------------------------------------------------------------
+
+def parse_directives(test_file: str) -> dict:
+    """Parse //@ directives from a test file. Returns a dict with relevant fields."""
+    directives = {
+        "edition": None,        # e.g. "2021"
+        "compile_flags": [],    # extra flags to pass to rustc
+        "ignore": False,        # skip this test
+        "revisions": [],        # list of revision names
+    }
+    try:
+        with open(test_file, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line.startswith("//@"):
+                    # directives only appear before any non-comment code
+                    if line and not line.startswith("//"):
+                        break
+                    continue
+                directive = line[3:].strip()
+
+                if directive.startswith("edition"):
+                    val = directive.split(":", 1)[-1].strip()
+                    directives["edition"] = val
+                elif directive.startswith("compile-flags:"):
+                    flags = directive.split(":", 1)[-1].strip().split()
+                    directives["compile_flags"].extend(flags)
+                elif directive.startswith("revisions:"):
+                    revs = directive.split(":", 1)[-1].strip().split()
+                    directives["revisions"].extend(revs)
+                elif re.match(r"ignore-", directive):
+                    directives["ignore"] = True
+                elif directive.startswith("only-"):
+                    # skip platform-specific tests
+                    directives["ignore"] = True
+    except OSError:
+        pass
+    return directives
+
+
+# ---------------------------------------------------------------------------
 # Core: run one test, merge profraws, delete them
 # ---------------------------------------------------------------------------
 
 def run_one(test_file: str, rustc: str, sysroot: str, llvm_profdata: str,
             running_profdata: str, tmpdir: str) -> bool:
     """
-    Compile test_file with the instrumented compiler.
+    Compile test_file with the instrumented compiler, respecting its //@ directives.
     Merge any .profraw files produced into running_profdata.
     Delete the .profraw files.
-    Returns True on success (compilation may fail — that's fine, we still collect coverage).
+    Returns True if profraw files were collected.
     """
-    profile_pattern = os.path.join(tmpdir, "test_%p.profraw")
+    directives = parse_directives(test_file)
 
+    if directives["ignore"]:
+        return False
+
+    profile_pattern = os.path.join(tmpdir, "test_%p.profraw")
     env = os.environ.copy()
     env["LLVM_PROFILE_FILE"] = profile_pattern
 
-    result = subprocess.run(
-        [rustc, "--sysroot", sysroot, test_file,
-         "--edition", "2021", "-o", "/dev/null",
-         "--crate-type", "bin"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    edition = directives["edition"] or "2015"  # compiletest default
+    extra_flags = directives["compile_flags"]
+
+    # Filter out flags that need a value we can't provide (e.g. -Z next-solver needs context)
+    # Just pass them through — rustc will ignore unknown ones or fail gracefully
+    cmd = [rustc, "--sysroot", sysroot, test_file,
+           "--edition", edition, "-o", "/dev/null",
+           "--crate-type", "bin"] + extra_flags
+
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True)
 
     # Collect whatever profraw files were written
     profraws = glob.glob(os.path.join(tmpdir, "test_*.profraw"))
